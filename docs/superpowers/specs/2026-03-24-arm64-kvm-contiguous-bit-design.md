@@ -30,23 +30,78 @@
 
 ## 2. 技术背景
 
-### 2.1 ARM Contiguous Bit 规范
+### 2.1 ARM Contiguous Bit 规范 (ARM DDI 0487 D8.7.1)
 
-根据 ARM ARM DDI 0487 D4.5.3：
-- Contiguous bit 是 PTE 的 bit 52
-- 当设置时，提示 MMU 该 PTE 属于一组连续条目
-- 这组连续条目可以被缓存到单个 TLB 条目中
-- 这是性能提示，不影响功能正确性
+根据 ARM ARM DDI 0487 D8.7.1（Stage-2 描述符字段）：
 
-### 2.2 支持的映射大小
+**Contiguous Bit 位置**：
+- Stage-2 Block/Table 描述符：bit 52
+- Stage-2 Page 描述符：bit 52
 
-根据 `Documentation/arch/arm64/hugetlbpage.rst`：
+**关键架构约束**：
 
-| 页大小 | CONT PTE | CONT PMD | 备注 |
-|--------|----------|----------|------|
-| 4KB    | 64KB (16 页) | 32MB | |
-| 16KB   | 2MB (16 页) | 1GB | |
-| 64KB   | 2MB (32 页) | 16GB | 目标场景 |
+1. **对齐要求 (Alignment)**：
+   - 虚拟地址必须对齐到 contiguous 区域边界
+   - 物理地址必须对齐到 contiguous 区域边界
+   - PTE 指针必须在 contiguous 边界对齐
+
+2. **Contiguous 块大小**：
+   | 页大小 | 转换级别 | N (连续条目数) | 映射总大小 |
+   |--------|----------|----------------|------------|
+   | 4KB    | Level 3 (PTE) | 16 | 64KB |
+   | 4KB    | Level 2 (PMD) | 32 | 32MB |
+   | 16KB   | Level 3 (PTE) | 16 | 256KB |
+   | 16KB   | Level 2 (PMD) | 16 | 32MB |
+   | 64KB   | Level 3 (PTE) | 32 | 2MB |
+   | 64KB   | Level 2 (PMD) | 16 | 512MB |
+
+3. **Software 使用要求**：
+   - 必须确保 N 个 PTE 都映射连续物理页
+   - 所有 PTE 的属性字段必须一致（除 AF/Dirty 外）
+   - 不允许部分覆盖 contiguous 区域
+   - 修改 contiguous 区域必须遵循 BBM 协议
+
+4. **实现定义行为**：
+   - 处理器可以忽略 contiguous hint
+   - TLB 可以自由选择是否合并条目
+   - 软件不能依赖特定的 TLB 行为
+
+### 2.2 Linux 内核 Contiguous 配置
+
+根据 `arch/arm64/Kconfig` 和 `arch/arm64/include/asm/pgtable-hwdef.h`：
+
+**Kconfig 配置**：
+```c
+config ARM64_CONT_PTE_SHIFT
+    int
+    default 5 if PAGE_SIZE_64KB    // 2^5 = 32 页
+    default 7 if PAGE_SIZE_16KB    // 2^7 = 128 页 (但实际使用 16 页)
+    default 4                      // 2^4 = 16 页 (4KB)
+
+config ARM64_CONT_PMD_SHIFT
+    int
+    default 5 if PAGE_SIZE_64KB    // 2^5 = 32 块
+    default 5 if PAGE_SIZE_16KB    // 2^5 = 32 块
+    default 4                      // 2^4 = 16 块
+```
+
+**实际映射大小计算**：
+```c
+// arch/arm64/include/asm/pgtable-hwdef.h
+#define CONT_PTE_SHIFT    (CONFIG_ARM64_CONT_PTE_SHIFT + PAGE_SHIFT)
+#define CONT_PTES         (1 << (CONT_PTE_SHIFT - PAGE_SHIFT))
+#define CONT_PTE_SIZE     (CONT_PTES * PAGE_SIZE)
+```
+
+**最终支持的映射大小**：
+| 页大小 | CONFIG_ARM64_CONT_PTE_SHIFT | CONT_PTES | CONT_PTE_SIZE |
+|--------|----------------------------|-----------|---------------|
+| 4KB    | 4                          | 16        | 64KB          |
+| 16KB   | 7                          | 128       | 2MB (16 页有效)  |
+| 64KB   | 5                          | 32        | 2MB           |
+
+**注意**：16KB 页配置下，虽然 CONT_PTES=128，但实际 contiguous 块仅使用 16 页（2MB），
+这是因为 ARM spec 规定 16KB 页在 Level 3 的 contiguous 块大小为 16 页。
 
 ### 2.3 通用 MMU 参考实现
 
@@ -205,42 +260,130 @@ kvm_pte_t kvm_contpte_ptep_get_lockless(kvm_pte_t *orig_ptep);
 
 ### 4.4 关键算法流程
 
-#### 4.4.1 Contiguous Fold 流程
+#### 4.4.1 Contiguous Fold 流程（严格对齐检查）
 
-```
+```c
 kvm_contpte_try_fold():
-1. 检查页大小对齐（64KB 页需 32 页对齐）
-2. 检查物理地址对齐（2MB 对齐）
-3. 检查 folio 覆盖范围（必须完全覆盖 contiguous 块）
-4. 验证所有 PTE 一致性：
-   - 所有 PTE 有效
-   - PFN 连续
-   - 保护属性一致（忽略 AF/Dirty）
-5. 调用 kvm_contpte_convert() 执行转换
-6. 返回成功
+1. 虚拟地址对齐检查：
+   - addr % CONT_PTE_SIZE == 0
+   - 如果不对齐，直接返回 false
+
+2. 物理地址对齐检查：
+   - phys % CONT_PTE_SIZE == 0
+   - 如果不对齐，直接返回 false
+
+3. PTE 指针对齐检查：
+   - ptep % (CONT_PTES * sizeof(kvm_pte_t)) == 0
+   - 如果不对齐，直接返回 false
+
+4. 检查 folio 覆盖范围：
+   - folio_start <= cont_start
+   - folio_end >= cont_end
+   - 必须完全覆盖 contiguous 块
+
+5. 验证所有 PTE 一致性：
+   for i in 0..CONT_PTES-1:
+     - pte[i] 必须是有效叶描述符
+     - pte[i] 的 PFN 必须连续：pte_pfn(pte[i]) == base_pfn + i
+     - pte[i] 的属性必须一致（忽略 AF/Dirty）
+       - ATTRINDX[2:0] 相同
+       - AP[1:0] 相同
+       - SH[1:0] 相同
+       - PXN/UXN 相同
+
+6. 调用 kvm_contpte_convert() 执行转换
+7. 返回 true 表示成功
 ```
 
-#### 4.4.2 Contiguous Convert 流程
+**对齐常量定义**：
+```c
+// 64KB 页配置示例
+#define CONT_PTE_SHIFT      5
+#define CONT_PTES           (1UL << CONT_PTE_SHIFT)  // 32
+#define CONT_PTE_SIZE       (CONT_PTES * PAGE_SIZE)  // 2MB
+#define CONT_PTE_MASK       (~(CONT_PTE_SIZE - 1))
 
+// 对齐检查宏
+#define IS_CONTPTE_ALIGNED(addr)  (((addr) & (CONT_PTE_SIZE - 1)) == 0)
+#define IS_CONTPTE_PTR_ALIGNED(ptep) \
+    (((unsigned long)(ptep) & (CONT_PTES * sizeof(kvm_pte_t) - 1)) == 0)
 ```
+
+#### 4.4.2 Contiguous Convert 流程（BBM 合规）
+
+```c
 kvm_contpte_convert():
-1. 对齐到 contiguous 块边界
-2. 开始 BBM 序列：
-   a. 聚合所有子 PTE 的 AF/Dirty 位
-   b. 清除原有 PTE（无效化）
-   c. 如果 FEAT_BBML2+noabort 不支持，执行 TLB flush
-3. 批量写入新 PTE（设置 contiguous bit）
-4. DSB 确保写入完成
+1. 对齐到 contiguous 块边界：
+   start_addr = addr & CONT_PTE_MASK
+   start_ptep = (ptep *)ALIGN_DOWN(ptep, CONT_PTES * sizeof(kvm_pte_t))
+
+2. 聚合所有子 PTE 的 AF/Dirty 位：
+   base_pte = pte[0] & ~CONT_PTE_BIT
+   for i in 0..CONT_PTES-1:
+     if pte[i] has AF bit:
+       base_pte |= PTE_AF
+     if pte[i] has Dirty bit:
+       base_pte |= PTE_DIRTY
+
+3. 开始 BBM (Break-Before-Make) 序列：
+
+   a) 清除所有原有 PTE（置为 invalid）：
+      for i in 0..CONT_PTES-1:
+        old_pte = __ptep_get_and_clear(start_ptep[i])
+        stage2_pte_write(start_ptep[i], KVM_INVALID_PTE)
+
+   b) DSB ISHST 确保所有 PTE 写入完成
+
+   c) TLB 无效化（根据 BBML 能力）：
+      if !system_supports_bbml2_noabort():
+        // BBML0/1: 必须立即无效化 TLB
+        kvm_tlb_flush_vmid_range(mmu, start_addr, CONT_PTE_SIZE)
+      else:
+        // BBML2+noabort: 可延迟到最终 flush
+        // TLB 冲突由硬件处理
+
+   d) 批量写入新 PTE（设置 contiguous bit）：
+      new_pte = base_pte | PTE_CONT
+      for i in 0..CONT_PTES-1:
+        stage2_pte_write(start_ptep[i], new_pte)
+        new_pte = pte_advance_pfn(new_pte, 1)
+
+   e) DSB ISHST 确保所有 PTE 写入完成
+
+4. 可选：ICache 无效化（如果映射为 executable）
 ```
+
+**BBM 合规性说明**：
+- BBM Level 0: 必须 Break（无效化）→ DSB → Make
+- BBM Level 1: 某些属性变更可免 Break
+- BBM Level 2+noabort: 权限放宽可免 Break，由硬件处理冲突
+
+**ARM Spec 依据**：
+- D8.7.1: "Software must ensure that no translation lookup can access a descriptor while it is being updated"
+- B2.2.3: Break-Before-Make 要求
 
 #### 4.4.3 Contiguous Unfold 流程
 
-```
+```c
 kvm_contpte_try_unfold():
-1. 检查 PTE 是否有 contiguous bit
-2. 清除 contiguous bit
-3. 调用 kvm_contpte_convert() 展开为独立 PTE
+1. 检查 PTE 是否有 contiguous bit：
+   if !(pte & PTE_CONT):
+     return  // 无需展开
+
+2. 清除 contiguous bit：
+   new_pte = pte & ~PTE_CONT
+
+3. 调用 kvm_contpte_convert() 展开为独立 PTE：
+   -  BBM 序列无效化原有 contiguous 条目
+   -  写入 N 个独立 PTE（每个 PFN 递增）
+
+4. TLB 无效化（如果 BBML2 不支持）
 ```
+
+**注意**：Unfold 操作主要在以下场景触发：
+- 写保护变更（写权限添加/移除）
+- 部分区域取消映射
+- 属性变更（如 memory type 更改）
 
 ### 4.5 与 Stage-2 Map 集成
 
@@ -345,12 +488,43 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 
 ## 7. 风险点和缓解措施
 
-| 风险 | 说明 | 缓解措施 |
-|------|------|----------|
-| BBM 协议违反 | 未正确执行 BBM 导致 TLB 冲突 | 严格遵循 `contpte_convert()` 流程 |
-| 并发竞争 | 多 VCPU 并发修改 PTE | 持有 mmu_lock，使用原子操作 |
-| 硬件兼容性 | 旧硬件不支持 BBML2 | 运行时检测 `system_supports_bbml2_noabort()` |
-| 性能回归 | 频繁 fold/unfold 开销 | 设置 hysteresis，避免抖动 |
+| 风险 | 说明 | 缓解措施 | Spec 依据 |
+|------|------|----------|-----------|
+| Alignment 违反 | 地址/物理页/PTE 未对齐导致未定义行为 | 三层对齐检查：VA、PA、ptep | D8.7.1 |
+| BBM 协议违反 | 未正确执行 BBM 导致 TLB 冲突 | 严格遵循 `contpte_convert()` BBM 序列 | B2.2.3 |
+| 部分覆盖 | folio 未完全覆盖 contiguous 块 | 检查 folio_start/cont_start 关系 | D8.7.1 |
+| 并发竞争 | 多 VCPU 并发修改 PTE | 持有 mmu_lock，使用原子操作 | - |
+| 硬件兼容性 | 旧硬件不支持 BBML2 | 运行时检测 `system_supports_bbml2_noabort()` | - |
+| 性能回归 | 频繁 fold/unfold 开销 | 设置 hysteresis，避免抖动 | - |
+| 属性不一致 | N 个 PTE 属性字段不匹配 | 逐项验证 ATTRINDX/AP/SH/PXN/UXN | D8.7.1 |
+
+### 7.1 强制对齐检查（KVM 实现必须遵守）
+
+```c
+// 所有检查必须通过才能使用 contiguous bit
+static bool kvm_contpte_is_aligned(phys_addr_t addr, phys_addr_t phys,
+                                   kvm_pte_t *ptep)
+{
+    // 1. 虚拟地址对齐
+    if (addr & (CONT_PTE_SIZE - 1))
+        return false;
+
+    // 2. 物理地址对齐
+    if (phys & (CONT_PTE_SIZE - 1))
+        return false;
+
+    // 3. PTE 指针对齐
+    if ((unsigned long)ptep & (CONT_PTES * sizeof(kvm_pte_t) - 1))
+        return false;
+
+    return true;
+}
+```
+
+**违反对齐要求的后果**：
+- ARM spec: "The results are UNPREDICTABLE"
+- 可能症状：TLB 未命中、数据损坏、系统崩溃
+- **KVM 策略**：对齐检查失败时静默退回到独立 PTE 映射
 
 ---
 
