@@ -15,45 +15,15 @@
 #include "contpte.h"
 
 /*
- * Get contiguous block size based on page configuration
- * Returns the total size in bytes of a contiguous mapping
- */
-static inline u64 get_contpte_size(void)
-{
-#ifdef CONFIG_ARM64_64K_PAGES
-	return 32 * PAGE_SIZE;	/* 2MB */
-#elif defined(CONFIG_ARM64_16K_PAGES)
-	return 16 * PAGE_SIZE;	/* 256KB (but actual valid is 16 pages=2MB) */
-#else
-	return 16 * PAGE_SIZE;	/* 64KB */
-#endif
-}
-
-/*
- * Get number of contiguous PTEs based on page configuration
- * Returns the number of PTE entries in a contiguous block
- */
-static inline unsigned int get_contptes(void)
-{
-#ifdef CONFIG_ARM64_64K_PAGES
-	return 32;
-#elif defined(CONFIG_ARM64_16K_PAGES)
-	return 16;	/* Actual valid count */
-#else
-	return 16;
-#endif
-}
-
-/*
  * Align PTE pointer down to contiguous boundary
+ * Uses standard CONT_PTES constant from asm/pgtable-hwdef.h
  * @ptep: PTE pointer to align
  *
  * Returns: PTE pointer aligned to contiguous block start
  */
 static inline kvm_pte_t *contpte_align_down(kvm_pte_t *ptep)
 {
-	unsigned int nr = get_contptes();
-	return PTR_ALIGN_DOWN(ptep, sizeof(*ptep) * nr);
+	return PTR_ALIGN_DOWN(ptep, sizeof(*ptep) * CONT_PTES);
 }
 
 /*
@@ -133,9 +103,8 @@ static bool contpte_is_consistent(kvm_pte_t *ptep, unsigned int nr,
 static void kvm_contpte_convert(struct kvm_s2_mmu *mmu, phys_addr_t addr,
 				kvm_pte_t *ptep, kvm_pte_t new_pte, bool set_cont)
 {
-	unsigned int nr = get_contptes();
-	u64 cont_size = get_contpte_size();
-	phys_addr_t start_addr = addr & ~(cont_size - 1);
+	unsigned int nr = CONT_PTES;
+	phys_addr_t start_addr = addr & ~(CONT_PTE_SIZE - 1);
 	kvm_pte_t *start_ptep = contpte_align_down(ptep);
 	kvm_pte_t base_pte;
 	unsigned int i;
@@ -153,7 +122,7 @@ static void kvm_contpte_convert(struct kvm_s2_mmu *mmu, phys_addr_t addr,
 
 	/* BBM Step 3: TLB invalidation (based on BBML capability) */
 	if (!system_supports_bbml2_noabort()) {
-		kvm_tlb_flush_vmid_range(mmu, start_addr, cont_size);
+		kvm_tlb_flush_vmid_range(mmu, start_addr, CONT_PTE_SIZE);
 	}
 
 	/* BBM Step 4: Write new PTEs in batch */
@@ -192,20 +161,18 @@ static void kvm_contpte_convert(struct kvm_s2_mmu *mmu, phys_addr_t addr,
 bool kvm_contpte_try_fold(struct kvm_s2_mmu *mmu, phys_addr_t addr,
 			  kvm_pte_t *ptep, kvm_pte_t pte, unsigned int nr)
 {
-	u64 cont_size = get_contpte_size();
-	unsigned int contptes = get_contptes();
 	phys_addr_t phys = kvm_pte_to_phys(pte);
 
 	/* Step 1: Three-layer alignment check */
-	if (!kvm_contpte_is_aligned(addr, phys, ptep, cont_size))
+	if (!kvm_contpte_is_aligned(addr, phys, ptep, CONT_PTE_SIZE))
 		return false;
 
 	/* Step 2: Check if nr is sufficient */
-	if (nr < contptes)
+	if (nr < CONT_PTES)
 		return false;
 
 	/* Step 3: Validate PTE consistency */
-	if (!contpte_is_consistent(ptep, contptes, pte))
+	if (!contpte_is_consistent(ptep, CONT_PTES, pte))
 		return false;
 
 	/* Step 4: Execute conversion with contiguous bit set */
@@ -257,11 +224,10 @@ EXPORT_SYMBOL_GPL(kvm_contpte_try_unfold);
 kvm_pte_t kvm_contpte_ptep_get(kvm_pte_t *ptep, kvm_pte_t orig_pte)
 {
 	kvm_pte_t *base = contpte_align_down(ptep);
-	unsigned int nr = get_contptes();
 	kvm_pte_t result = orig_pte;
 	unsigned int i;
 
-	for (i = 0; i < nr; i++) {
+	for (i = 0; i < CONT_PTES; i++) {
 		kvm_pte_t pte = READ_ONCE(base[i]);
 		if (pte & KVM_PTE_LEAF_ATTR_LO_S2_AF) {
 			result |= KVM_PTE_LEAF_ATTR_LO_S2_AF;
@@ -294,7 +260,6 @@ EXPORT_SYMBOL_GPL(kvm_contpte_ptep_get);
 kvm_pte_t kvm_contpte_ptep_get_lockless(kvm_pte_t *orig_ptep)
 {
 	kvm_pte_t *base = contpte_align_down(orig_ptep);
-	unsigned int nr = get_contptes();
 	kvm_pte_t first = READ_ONCE(*orig_ptep);
 	kvm_pte_t pte, expected_pte;
 	unsigned long base_pfn;
@@ -309,7 +274,7 @@ kvm_pte_t kvm_contpte_ptep_get_lockless(kvm_pte_t *orig_ptep)
 	expected_pte = first & ~KVM_PTE_CONT;
 
 	/* Verify all PTEs in contiguous range */
-	for (i = 0; i < nr; i++, base_pfn++) {
+	for (i = 0; i < CONT_PTES; i++, base_pfn++) {
 		pte = READ_ONCE(base[i]);
 
 		/* Check contiguous bit is set */

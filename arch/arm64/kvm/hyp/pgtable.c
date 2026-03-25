@@ -959,8 +959,6 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	u64 granule = kvm_granule_size(ctx->level);
 	struct kvm_pgtable *pgt = data->mmu->pgt;
 	struct kvm_pgtable_mm_ops *mm_ops = ctx->mm_ops;
-	unsigned int contptes;
-	u64 cont_size;
 	u64 remaining;
 
 	if (!stage2_leaf_mapping_allowed(ctx, data))
@@ -1016,26 +1014,16 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	 * of PTEs that map physically contiguous memory.
 	 */
 	if (ctx->level == KVM_PGTABLE_LAST_LEVEL && !data->annotation) {
-#ifdef CONFIG_ARM64_64K_PAGES
-		contptes = 32;
-		cont_size = 32 * PAGE_SIZE;
-#elif defined(CONFIG_ARM64_16K_PAGES)
-		contptes = 16;
-		cont_size = 16 * PAGE_SIZE;
-#else
-		contptes = 16;
-		cont_size = 16 * PAGE_SIZE;
-#endif
 		remaining = ctx->end - ctx->addr;
 
 		/* Check if we can attempt contiguous fold */
-		if (remaining >= cont_size &&
-		    IS_ALIGNED(ctx->addr, cont_size) &&
-		    IS_ALIGNED(phys, cont_size) &&
-		    IS_CONTPTE_PTR_ALIGNED(ctx->ptep, contptes)) {
+		if (remaining >= CONT_PTE_SIZE &&
+		    IS_ALIGNED(ctx->addr, CONT_PTE_SIZE) &&
+		    IS_ALIGNED(phys, CONT_PTE_SIZE) &&
+		    IS_CONTPTE_PTR_ALIGNED(ctx->ptep, CONT_PTES)) {
 			/* Try to fold into contiguous block */
 			if (kvm_contpte_try_fold(data->mmu, ctx->addr,
-						 ctx->ptep, new, contptes))
+						 ctx->ptep, new, CONT_PTES))
 				return 0;
 		}
 	}
