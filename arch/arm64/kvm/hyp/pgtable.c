@@ -8,8 +8,10 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/types.h>
 #include <asm/kvm_pgtable.h>
 #include <asm/stage2_pgtable.h>
+#include "../contpte.h"
 
 struct kvm_pgtable_walk_data {
 	struct kvm_pgtable_walker	*walker;
@@ -957,6 +959,9 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	u64 granule = kvm_granule_size(ctx->level);
 	struct kvm_pgtable *pgt = data->mmu->pgt;
 	struct kvm_pgtable_mm_ops *mm_ops = ctx->mm_ops;
+	unsigned int contptes;
+	u64 cont_size;
+	u64 remaining;
 
 	if (!stage2_leaf_mapping_allowed(ctx, data))
 		return -E2BIG;
@@ -1004,6 +1009,36 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 		mm_ops->icache_inval_pou(kvm_pte_follow(new, mm_ops), granule);
 
 	stage2_make_pte(ctx, new);
+
+	/*
+	 * Attempt contiguous fold optimization for Stage-2 leaf mappings.
+	 * This reduces TLB pressure by setting the contiguous bit on a range
+	 * of PTEs that map physically contiguous memory.
+	 */
+	if (ctx->level == KVM_PGTABLE_LAST_LEVEL && !data->annotation) {
+#ifdef CONFIG_ARM64_64K_PAGES
+		contptes = 32;
+		cont_size = 32 * PAGE_SIZE;
+#elif defined(CONFIG_ARM64_16K_PAGES)
+		contptes = 16;
+		cont_size = 16 * PAGE_SIZE;
+#else
+		contptes = 16;
+		cont_size = 16 * PAGE_SIZE;
+#endif
+		remaining = ctx->end - ctx->addr;
+
+		/* Check if we can attempt contiguous fold */
+		if (remaining >= cont_size &&
+		    IS_ALIGNED(ctx->addr, cont_size) &&
+		    IS_ALIGNED(phys, cont_size) &&
+		    IS_CONTPTE_PTR_ALIGNED(ctx->ptep, contptes)) {
+			/* Try to fold into contiguous block */
+			if (kvm_contpte_try_fold(data->mmu, ctx->addr,
+						 ctx->ptep, new, contptes))
+				return 0;
+		}
+	}
 
 	return 0;
 }
