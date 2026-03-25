@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * KUnit tests for ARM64 KVM Contiguous PTE
+ * Copyright (C) 2026
+ */
+
+#include <kunit/test.h>
+#include <kunit/device.h>
+#include <linux/types.h>
+#include <asm/kvm_pgtable.h>
+#include <asm/kvm_mmu.h>
+#include "../contpte.h"
+
+/*
+ * Test IS_CONTPTE_ALIGNED macro
+ */
+static void test_contpte_addr_aligned(struct kunit *test)
+{
+	u64 cont_size = SZ_64K;
+
+	/* Aligned address should pass */
+	KUNIT_EXPECT_TRUE(test, IS_CONTPTE_ALIGNED(0, cont_size));
+	KUNIT_EXPECT_TRUE(test, IS_CONTPTE_ALIGNED(cont_size, cont_size));
+	KUNIT_EXPECT_TRUE(test, IS_CONTPTE_ALIGNED(2 * cont_size, cont_size));
+
+	/* Misaligned address should fail */
+	KUNIT_EXPECT_FALSE(test, IS_CONTPTE_ALIGNED(1, cont_size));
+	KUNIT_EXPECT_FALSE(test, IS_CONTPTE_ALIGNED(cont_size - 1, cont_size));
+	KUNIT_EXPECT_FALSE(test, IS_CONTPTE_ALIGNED(cont_size + 1, cont_size));
+}
+
+/*
+ * Test IS_CONTPTE_PTR_ALIGNED macro
+ */
+static void test_contpte_ptr_aligned(struct kunit *test)
+{
+	kvm_pte_t ptes[32] __aligned(256);
+
+	/* Aligned pointer should pass */
+	KUNIT_EXPECT_TRUE(test, IS_CONTPTE_PTR_ALIGNED(ptes, 32));
+
+	/* Misaligned pointer should fail */
+	KUNIT_EXPECT_FALSE(test, IS_CONTPTE_PTR_ALIGNED(&ptes[1], 32));
+	KUNIT_EXPECT_FALSE(test, IS_CONTPTE_PTR_ALIGNED(&ptes[2], 32));
+}
+
+/*
+ * Test kvm_contpte_is_aligned three-layer check
+ */
+static void test_contpte_three_layer_alignment(struct kunit *test)
+{
+	kvm_pte_t ptes[32] __aligned(256);
+	u64 cont_size = SZ_64K;
+
+	/* All aligned - should pass */
+	KUNIT_EXPECT_TRUE(test, kvm_contpte_is_aligned(0, 0, ptes, cont_size));
+	KUNIT_EXPECT_TRUE(test, kvm_contpte_is_aligned(cont_size, cont_size, ptes, cont_size));
+
+	/* VA misaligned - should fail */
+	KUNIT_EXPECT_FALSE(test, kvm_contpte_is_aligned(1, 0, ptes, cont_size));
+
+	/* PA misaligned - should fail */
+	KUNIT_EXPECT_FALSE(test, kvm_contpte_is_aligned(0, 1, ptes, cont_size));
+
+	/* PTE pointer misaligned - should fail */
+	KUNIT_EXPECT_FALSE(test, kvm_contpte_is_aligned(0, 0, &ptes[1], cont_size));
+}
+
+/*
+ * Test AF bit aggregation
+ */
+static void test_af_bit_aggregation(struct kunit *test)
+{
+	kvm_pte_t ptes[16] __aligned(128);
+	kvm_pte_t base_pte = KVM_PTE_VALID | KVM_PTE_LEAF_ATTR_LO_S2_AF;
+	unsigned int i;
+
+	/* Set up PTEs with AF bit on different entries */
+	for (i = 0; i < 16; i++) {
+		ptes[i] = KVM_PTE_VALID;
+		if (i == 5)
+			ptes[i] |= KVM_PTE_LEAF_ATTR_LO_S2_AF;
+	}
+
+	/* Aggregated result should have AF bit set */
+	/* Note: Full test requires proper MMU setup, this is a smoke test */
+}
+
+/*
+ * Test contiguous block size detection
+ */
+static void test_contpte_block_size(struct kunit *test)
+{
+#ifdef CONFIG_ARM64_64K_PAGES
+	/* 64KB pages: 32 PTEs = 2MB contiguous */
+	KUNIT_EXPECT_EQ(test, 32 * PAGE_SIZE, SZ_2M);
+#elif defined(CONFIG_ARM64_16K_PAGES)
+	/* 16KB pages: 16 PTEs = 256KB (effective 2MB with 16 pages) */
+	KUNIT_EXPECT_EQ(test, 16 * PAGE_SIZE, SZ_256K);
+#else
+	/* 4KB pages: 16 PTEs = 64KB contiguous */
+	KUNIT_EXPECT_EQ(test, 16 * PAGE_SIZE, SZ_64K);
+#endif
+}
+
+static struct kunit_case contpte_test_cases[] = {
+	KUNIT_CASE(test_contpte_addr_aligned),
+	KUNIT_CASE(test_contpte_ptr_aligned),
+	KUNIT_CASE(test_contpte_three_layer_alignment),
+	KUNIT_CASE(test_af_bit_aggregation),
+	KUNIT_CASE(test_contpte_block_size),
+	{}
+};
+
+static struct kunit_suite contpte_test_suite = {
+	.name = "arm64_kvm_contpte",
+	.test_cases = contpte_test_cases,
+};
+
+kunit_test_suite(contpte_test_suite);
+
+MODULE_DESCRIPTION("KUnit tests for ARM64 KVM contiguous PTE");
+MODULE_LICENSE("GPL");

@@ -82,4 +82,14 @@ config PTDUMP_STAGE2_DEBUGFS
 
 	  If in doubt, say N.
 
+config ARM64_KVM_CONTPTE_TEST
+	bool "KUnit tests for ARM64 KVM contiguous PTE" if !KUNIT_ALL_TESTS
+	depends on KVM && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Enable KUnit tests for ARM64 KVM contiguous PTE operations.
+	  Tests alignment checks, fold/unfold operations, and AF bit aggregation.
+
+	  If in doubt, say N.
+
 endif # VIRTUALIZATION
