@@ -296,17 +296,33 @@ kvm_pte_t kvm_contpte_ptep_get_lockless(kvm_pte_t *orig_ptep)
 	kvm_pte_t *base = contpte_align_down(orig_ptep);
 	unsigned int nr = get_contptes();
 	kvm_pte_t first = READ_ONCE(*orig_ptep);
-	kvm_pte_t pte;
+	kvm_pte_t pte, expected_pte;
+	unsigned long base_pfn;
 	unsigned int i;
 
 	/* If not a contiguous block, return directly */
 	if (!(first & KVM_PTE_CONT))
 		return first;
 
-	/* Verify all PTEs in contiguous range have contiguous bit set */
-	for (i = 0; i < nr; i++) {
+	/* Extract base PFN and mask for comparison */
+	base_pfn = kvm_pte_to_pfn(first) - (orig_ptep - base);
+	expected_pte = first & ~KVM_PTE_CONT;
+
+	/* Verify all PTEs in contiguous range */
+	for (i = 0; i < nr; i++, base_pfn++) {
 		pte = READ_ONCE(base[i]);
+
+		/* Check contiguous bit is set */
 		if (!(pte & KVM_PTE_CONT))
+			return 0; /* Inconsistent */
+
+		/* Check PFN is contiguous */
+		if (kvm_pte_to_pfn(pte) != base_pfn)
+			return 0; /* Inconsistent */
+
+		/* Check attributes match (ignoring AF and contiguous bit) */
+		if ((pte & ~KVM_PTE_CONT & ~KVM_PTE_LEAF_ATTR_LO_S2_AF) !=
+		    (expected_pte & ~KVM_PTE_LEAF_ATTR_LO_S2_AF))
 			return 0; /* Inconsistent */
 	}
 
