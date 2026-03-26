@@ -964,6 +964,16 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	if (!stage2_leaf_mapping_allowed(ctx, data))
 		return -E2BIG;
 
+	/*
+	 * If the old PTE has contiguous bit set, we must unfold it before
+	 * modifying permissions or attributes. This is required by BBM protocol
+	 * for permission changes that break contiguous block consistency.
+	 */
+	if (ctx->old & KVM_PTE_CONT) {
+		kvm_contpte_try_unfold(data->mmu, ctx->addr,
+				       ctx->ptep, ctx->old);
+	}
+
 	if (!data->annotation)
 		new = kvm_init_valid_leaf_pte(phys, data->attr, ctx->level);
 	else
@@ -1183,6 +1193,14 @@ static int stage2_unmap_walker(const struct kvm_pgtable_visit_ctx *ctx,
 		return 0;
 	}
 
+	/*
+	 * If the old PTE has contiguous bit set, we must unfold it before
+	 * unmapping. This ensures BBM compliance and proper TLB invalidation.
+	 */
+	if (ctx->old & KVM_PTE_CONT) {
+		kvm_contpte_try_unfold(mmu, ctx->addr, ctx->ptep, ctx->old);
+	}
+
 	if (kvm_pte_table(ctx->old, ctx->level)) {
 		childp = kvm_pte_follow(ctx->old, mm_ops);
 
@@ -1239,9 +1257,19 @@ static int stage2_attr_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	kvm_pte_t pte = ctx->old;
 	struct stage2_attr_data *data = ctx->arg;
 	struct kvm_pgtable_mm_ops *mm_ops = ctx->mm_ops;
+	struct kvm_s2_mmu *mmu = data->pte ? ctx->mmu->pgt->mmu : NULL;
 
 	if (!kvm_pte_valid(ctx->old))
 		return -EAGAIN;
+
+	/*
+	 * If the old PTE has contiguous bit set and we are modifying
+	 * attributes (not just AF), we must unfold it first for BBM compliance.
+	 */
+	if ((ctx->old & KVM_PTE_CONT) &&
+	    ((data->attr_set | data->attr_clr) & ~KVM_PTE_LEAF_ATTR_LO_S2_AF)) {
+		kvm_contpte_try_unfold(ctx->mmu->pgt->mmu, ctx->addr, ctx->ptep, ctx->old);
+	}
 
 	data->level = ctx->level;
 	data->pte = pte;
