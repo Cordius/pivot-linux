@@ -1257,7 +1257,6 @@ static int stage2_attr_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	kvm_pte_t pte = ctx->old;
 	struct stage2_attr_data *data = ctx->arg;
 	struct kvm_pgtable_mm_ops *mm_ops = ctx->mm_ops;
-	struct kvm_s2_mmu *mmu = data->pte ? ctx->mmu->pgt->mmu : NULL;
 
 	if (!kvm_pte_valid(ctx->old))
 		return -EAGAIN;
