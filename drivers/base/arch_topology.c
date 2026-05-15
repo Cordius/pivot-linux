@@ -228,6 +228,17 @@ static void update_topology_flags_workfn(struct work_struct *work)
 	update_topology = 0;
 }
 
+/*
+ * Force an asynchronous sched_domain rebuild.  Called from paravirt
+ * capacity detection when vCPU migration changes the effective CPU
+ * capacity — the scheduler must re-scan asym_cap groups.
+ */
+void topology_force_update(void)
+{
+	schedule_work(&update_topology_flags_work);
+}
+EXPORT_SYMBOL_GPL(topology_force_update);
+
 static u32 *raw_capacity;
 
 static int free_raw_capacity(void)

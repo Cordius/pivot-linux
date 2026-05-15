@@ -16,6 +16,7 @@ int pcibus_to_node(struct pci_bus *bus);
 #endif /* CONFIG_NUMA */
 
 #include <linux/arch_topology.h>
+#include <asm/pv_capacity.h>
 
 void update_freq_counters_refs(void);
 
@@ -27,7 +28,21 @@ void update_freq_counters_refs(void);
 #define arch_scale_freq_ref topology_get_freq_ref
 
 /* Replace task scheduler's default cpu-invariant accounting */
-#define arch_scale_cpu_capacity topology_get_cpu_scale
+/*
+ * In a KVM guest, cpu capacity may differ per-vCPU depending on
+ * the host pCPU topology.  Check the paravirt shared page first;
+ * if the hypervisor hasn't populated it (capacity==0) or we're on
+ * bare metal, fall back to the static DT/CPPC-derived value.
+ *
+ * The pv_capacity_get() call includes change detection — if the
+ * value changed since last read (vCPU migrated), it triggers an
+ * asynchronous sched_domain rebuild via topology_force_update().
+ */
+#define arch_scale_cpu_capacity(cpu)					\
+	({								\
+		unsigned long __cap = pv_capacity_get(cpu);		\
+		__cap ?: topology_get_cpu_scale(cpu);			\
+	})
 
 /* Enable topology flag updates */
 #define arch_update_cpu_topology topology_update_cpu_topology

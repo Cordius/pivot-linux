@@ -46,6 +46,8 @@
 #include <kvm/arm_pmu.h>
 #include <kvm/arm_psci.h>
 
+#include <asm/pv_capacity.h>
+
 #include "sys_regs.h"
 
 static enum kvm_mode kvm_mode = KVM_MODE_DEFAULT;
@@ -669,6 +671,16 @@ nommu:
 	vcpu->cpu = cpu;
 
 	/*
+	 * Initialize the sched info shared page with this pCPU's capacity.
+	 * Done under get_cpu() protection in vcpu_load().
+	 */
+	if (kvm_arm_pv_capacity_supported(vcpu)) {
+		u32 cap = (u32)topology_get_cpu_scale(cpu);
+		kvm_write_guest(vcpu->kvm, vcpu->arch.pvcap.base,
+				&cap, sizeof(cap));
+	}
+
+	/*
 	 * The timer must be loaded before the vgic to correctly set up physical
 	 * interrupt deactivation in nested state (e.g. timer interrupt).
 	 */
@@ -1243,6 +1255,23 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 
 		if (ret > 0)
 			ret = check_vcpu_requests(vcpu);
+
+		/*
+		 * Push current pCPU capacity to guest shared page.
+		 * Done right before preempt_disable() so
+		 * kvm_write_guest() is safe (preemption still on).
+		 * If the vCPU migrates between this write and
+		 * preempt_disable(), the guest sees a slightly stale
+		 * capacity for at most one VM entry cycle — bounded
+		 * by one VM exit duration.
+		 */
+		if (vcpu->arch.pvcap.base != INVALID_GPA) {
+			u32 cap = (u32)topology_get_cpu_scale(
+					smp_processor_id());
+			kvm_write_guest(vcpu->kvm,
+					vcpu->arch.pvcap.base,
+					&cap, sizeof(cap));
+		}
 
 		/*
 		 * Preparing the interrupts to be injected also

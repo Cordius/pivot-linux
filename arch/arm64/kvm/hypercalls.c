@@ -9,6 +9,9 @@
 #include <kvm/arm_hypercalls.h>
 #include <kvm/arm_psci.h>
 
+extern long kvm_hypercall_pv_capacity_features(struct kvm_vcpu *vcpu);
+extern gpa_t kvm_init_pv_capacity(struct kvm_vcpu *vcpu);
+
 #define KVM_ARM_SMCCC_STD_FEATURES				\
 	GENMASK(KVM_REG_ARM_STD_BMAP_BIT_COUNT - 1, 0)
 #define KVM_ARM_SMCCC_STD_HYP_FEATURES				\
@@ -110,6 +113,10 @@ static bool kvm_smccc_test_fw_bmap(struct kvm_vcpu *vcpu, u32 func_id)
 	case ARM_SMCCC_HV_PV_TIME_FEATURES:
 	case ARM_SMCCC_HV_PV_TIME_ST:
 		return test_bit(KVM_REG_ARM_STD_HYP_BIT_PV_TIME,
+				&smccc_feat->std_hyp_bmap);
+	case ARM_SMCCC_HV_PV_SCHED_INFO_FEATURES:
+	case ARM_SMCCC_HV_PV_SCHED_INFO:
+		return test_bit(KVM_REG_ARM_STD_HYP_BIT_PV_SCHED_INFO,
 				&smccc_feat->std_hyp_bmap);
 	case ARM_SMCCC_VENDOR_HYP_KVM_FEATURES_FUNC_ID:
 	case ARM_SMCCC_VENDOR_HYP_CALL_UID_FUNC_ID:
@@ -345,6 +352,11 @@ int kvm_smccc_call_handler(struct kvm_vcpu *vcpu)
 				     &smccc_feat->std_hyp_bmap))
 				val[0] = SMCCC_RET_SUCCESS;
 			break;
+		case ARM_SMCCC_HV_PV_SCHED_INFO_FEATURES:
+			if (test_bit(KVM_REG_ARM_STD_HYP_BIT_PV_SCHED_INFO,
+				     &smccc_feat->std_hyp_bmap))
+				val[0] = SMCCC_RET_SUCCESS;
+			break;
 		}
 		break;
 	case ARM_SMCCC_HV_PV_TIME_FEATURES:
@@ -352,6 +364,14 @@ int kvm_smccc_call_handler(struct kvm_vcpu *vcpu)
 		break;
 	case ARM_SMCCC_HV_PV_TIME_ST:
 		gpa = kvm_init_stolen_time(vcpu);
+		if (gpa != INVALID_GPA)
+			val[0] = gpa;
+		break;
+	case ARM_SMCCC_HV_PV_SCHED_INFO_FEATURES:
+		val[0] = kvm_hypercall_pv_capacity_features(vcpu);
+		break;
+	case ARM_SMCCC_HV_PV_SCHED_INFO:
+		gpa = kvm_init_pv_capacity(vcpu);
 		if (gpa != INVALID_GPA)
 			val[0] = gpa;
 		break;

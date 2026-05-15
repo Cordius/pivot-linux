@@ -20,8 +20,11 @@
 #include <linux/types.h>
 #include <linux/static_call.h>
 #include <linux/sched/cputime.h>
+#include <linux/topology.h>
+#include <linux/mm.h>
 
 #include <asm/paravirt.h>
+#include <asm/pv_capacity.h>
 #include <asm/pvclock-abi.h>
 #include <asm/smp_plat.h>
 
@@ -162,6 +165,154 @@ int __init pv_time_init(void)
 		static_key_slow_inc(&paravirt_steal_rq_enabled);
 
 	pr_info("using stolen time PV\n");
+
+	pv_capacity_init();
+
+	return 0;
+}
+
+struct pv_capacity_region {
+	struct pv_capacity __rcu *kaddr;
+	struct page *page;
+};
+
+static DEFINE_PER_CPU(struct pv_capacity_region, capacity_region);
+static DEFINE_PER_CPU(u32, pv_capacity_cached);
+
+unsigned long pv_capacity_get(int cpu)
+{
+	struct pv_capacity *kaddr;
+	struct pv_capacity_region *reg;
+	u32 cap;
+
+	reg = per_cpu_ptr(&capacity_region, cpu);
+
+	rcu_read_lock();
+	kaddr = rcu_dereference(reg->kaddr);
+	if (!kaddr) {
+		rcu_read_unlock();
+		return 0;
+	}
+
+	cap = READ_ONCE(kaddr->capacity);
+	rcu_read_unlock();
+
+	if (!cap)
+		return 0;
+
+	/*
+	 * Capacity changed since last read → vCPU migrated to
+	 * different pCPU.  Kick async sched_domain rebuild so
+	 * SD_ASYM_CPUCAPACITY and asym_cap_list stay in sync.
+	 */
+	if (cap != per_cpu(pv_capacity_cached, cpu)) {
+		per_cpu(pv_capacity_cached, cpu) = cap;
+		topology_force_update();
+	}
+
+	return cap;
+}
+
+static int capacity_cpu_down_prepare(unsigned int cpu)
+{
+	struct pv_capacity *kaddr;
+	struct pv_capacity_region *reg;
+
+	reg = this_cpu_ptr(&capacity_region);
+	if (!reg->kaddr)
+		return 0;
+
+	kaddr = rcu_replace_pointer(reg->kaddr, NULL, true);
+	synchronize_rcu();
+	memunmap(kaddr);
+	if (reg->page) {
+		__free_pages(reg->page, 0);
+		reg->page = NULL;
+	}
+
+	return 0;
+}
+
+static int capacity_cpu_online(unsigned int cpu)
+{
+	struct pv_capacity *kaddr;
+	struct pv_capacity_region *reg;
+	struct arm_smccc_res res;
+	struct page *page;
+	phys_addr_t pa;
+
+	reg = this_cpu_ptr(&capacity_region);
+
+	page = alloc_pages(GFP_KERNEL | __GFP_ZERO, 0);
+	if (!page) {
+		pr_warn("Failed to allocate capacity info page\n");
+		return -ENOMEM;
+	}
+
+	pa = page_to_phys(page);
+
+	arm_smccc_1_1_invoke(ARM_SMCCC_HV_PV_SCHED_INFO, pa, &res);
+
+	if (res.a0 == SMCCC_RET_NOT_SUPPORTED) {
+		__free_pages(page, 0);
+		return -EINVAL;
+	}
+
+	kaddr = memremap(res.a0, sizeof(struct pv_capacity), MEMREMAP_WB);
+
+	if (!kaddr) {
+		pr_warn("Failed to map capacity info data structure\n");
+		__free_pages(page, 0);
+		return -ENOMEM;
+	}
+
+	reg->page = page;
+	rcu_assign_pointer(reg->kaddr, kaddr);
+
+	return 0;
+}
+
+static int __init pv_capacity_setup_hp(void)
+{
+	int ret;
+
+	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
+				"hypervisor/arm/pvcapacity:online",
+				capacity_cpu_online,
+				capacity_cpu_down_prepare);
+	if (ret < 0)
+		return ret;
+	return 0;
+}
+
+static bool __init has_pv_capacity(void)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_1_1_invoke(ARM_SMCCC_ARCH_FEATURES_FUNC_ID,
+			     ARM_SMCCC_HV_PV_SCHED_INFO_FEATURES, &res);
+
+	if (res.a0 != SMCCC_RET_SUCCESS)
+		return false;
+
+	arm_smccc_1_1_invoke(ARM_SMCCC_HV_PV_SCHED_INFO_FEATURES,
+			     ARM_SMCCC_HV_PV_SCHED_INFO, &res);
+
+	return (res.a0 == SMCCC_RET_SUCCESS);
+}
+
+int __init pv_capacity_init(void)
+{
+	int ret;
+
+	if (!has_pv_capacity())
+		return 0;
+
+	ret = pv_capacity_setup_hp();
+	if (ret)
+		return ret;
+
+	pr_info("using capacity PV\n");
 
 	return 0;
 }

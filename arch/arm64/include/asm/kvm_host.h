@@ -918,6 +918,11 @@ struct kvm_vcpu_arch {
 		gpa_t base;
 	} steal;
 
+		/* Guest PV cpu capacity state */
+	struct {
+		gpa_t base;
+	} pvcap;
+
 	/* Per-vcpu CCSIDR override or NULL */
 	u32 *ccsidr;
 
@@ -1337,11 +1342,17 @@ void kvm_arm_vmid_clear_active(void);
 static inline void kvm_arm_pvtime_vcpu_init(struct kvm_vcpu_arch *vcpu_arch)
 {
 	vcpu_arch->steal.base = INVALID_GPA;
+		vcpu_arch->pvcap.base = INVALID_GPA;
 }
 
 static inline bool kvm_arm_is_pvtime_enabled(struct kvm_vcpu_arch *vcpu_arch)
 {
 	return (vcpu_arch->steal.base != INVALID_GPA);
+}
+
+static inline bool kvm_arm_pv_capacity_supported(struct kvm_vcpu *vcpu)
+{
+	return (vcpu->arch.pvcap.base != INVALID_GPA);
 }
 
 struct kvm_vcpu *kvm_mpidr_to_vcpu(struct kvm *kvm, unsigned long mpidr);
