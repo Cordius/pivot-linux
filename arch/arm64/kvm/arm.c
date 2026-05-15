@@ -530,7 +530,7 @@ int kvm_arch_vcpu_create(struct kvm_vcpu *vcpu)
 
 	kvm_pmu_vcpu_init(vcpu);
 
-	kvm_arm_pvtime_vcpu_init(&vcpu->arch);
+	kvm_arm_pv_vcpu_init(&vcpu->arch);
 
 	vcpu->arch.hw_mmu = &vcpu->kvm->arch.mmu;
 
@@ -671,13 +671,16 @@ nommu:
 	vcpu->cpu = cpu;
 
 	/*
-	 * Initialize the sched info shared page with this pCPU's capacity.
-	 * Done under get_cpu() protection in vcpu_load().
+	 * Push current pCPU capacity to the guest PV shared page.
+	 * Only writes when value changed - vcpu_load fires far less
 	 */
 	if (kvm_arm_pv_capacity_supported(vcpu)) {
 		u32 cap = (u32)topology_get_cpu_scale(cpu);
-		kvm_write_guest(vcpu->kvm, vcpu->arch.pvcap.base,
-				&cap, sizeof(cap));
+		if (vcpu->arch.pvcap.last_cap != cap) {
+			vcpu->arch.pvcap.last_cap = cap;
+			kvm_write_guest(vcpu->kvm, vcpu->arch.pvcap.base,
+					&cap, sizeof(cap));
+		}
 	}
 
 	/*
@@ -1255,23 +1258,6 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 
 		if (ret > 0)
 			ret = check_vcpu_requests(vcpu);
-
-		/*
-		 * Push current pCPU capacity to guest shared page.
-		 * Done right before preempt_disable() so
-		 * kvm_write_guest() is safe (preemption still on).
-		 * If the vCPU migrates between this write and
-		 * preempt_disable(), the guest sees a slightly stale
-		 * capacity for at most one VM entry cycle — bounded
-		 * by one VM exit duration.
-		 */
-		if (vcpu->arch.pvcap.base != INVALID_GPA) {
-			u32 cap = (u32)topology_get_cpu_scale(
-					smp_processor_id());
-			kvm_write_guest(vcpu->kvm,
-					vcpu->arch.pvcap.base,
-					&cap, sizeof(cap));
-		}
 
 		/*
 		 * Preparing the interrupts to be injected also
